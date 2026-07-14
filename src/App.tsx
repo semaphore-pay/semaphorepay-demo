@@ -1,20 +1,21 @@
 import { useEffect, useState, useCallback } from "react"
 import { useSemaphorePayStore } from "@semaphore-pay/client/react"
-import { type Plan, type Product, type FeatureInput } from "@semaphore-pay/client"
+import { type Plan, type Product, type Feature, type FeatureInput } from "@semaphore-pay/client"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
-import { Check, Crown, Zap, Lock, Unlock, RefreshCw, Loader2, Settings, Save, Zap as ZapIcon } from "lucide-react"
+import { Check, Crown, Zap, RefreshCw, Loader2, Settings, Save, Zap as ZapIcon, UserPlus } from "lucide-react"
 import { cn } from "@/lib/utils"
 
 const DEFAULT_CONFIG = {
   baseUrl: "https://api.semaphorepay.tech",
-  apiKey: "sem_pk_test_55670b80796a4f9ebba5bc651015d655",
-  collectionId: "col_e6948d763eaf4f1ca5f40547fb391f93",
+  apiKey: "sem_pk_test_3a118c8952ae4b928757851eedc5b953",
+  collectionId: "col_bc2ff9001be141068e5dd0ea52370820",
 }
 
 const STORAGE_KEY = "semaphore-demo-config"
+const USER_STORAGE_KEY = "semaphore-demo-user"
 
 function generateRandomUserId(): string {
   return `user_${Math.random().toString(36).substring(2, 15)}`
@@ -36,16 +37,35 @@ function saveConfig(config: typeof DEFAULT_CONFIG) {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(config))
 }
 
+function loadUser(): { userId: string; email: string } | null {
+  try {
+    const stored = localStorage.getItem(USER_STORAGE_KEY)
+    if (stored) return JSON.parse(stored)
+  } catch {}
+  return null
+}
+
+function saveUser(userId: string, email: string) {
+  localStorage.setItem(USER_STORAGE_KEY, JSON.stringify({ userId, email }))
+}
+
+function clearUser() {
+  localStorage.removeItem(USER_STORAGE_KEY)
+}
+
 export default function App() {
-  const { client, ready, customerId, subscribed, subscriptionStatus, initialize, setCustomerId, error, reset } = useSemaphorePayStore()
+  const { client, ready, customerId, subscribed, subscriptionStatus, initialize, setCustomerId, setSubscriptionStatus, error, reset } = useSemaphorePayStore()
 
   const [userId, setUserId] = useState<string>("")
   const [email, setEmail] = useState<string>("")
   const [plans, setPlans] = useState<Plan[]>([])
   const [products, setProducts] = useState<Product[]>([])
+  const [features, setFeatures] = useState<Feature[]>([])
   const [loading, setLoading] = useState(false)
-  const [entitlements, setEntitlements] = useState<Record<string, { allowed: boolean; remaining: number | null; limit: number | null }>>({})
+  const [entitlements, setEntitlements] = useState<Record<string, { allowed: boolean; remaining: number | null; limit: number | null; unlimited: boolean }>>({})
   const [purchasing, setPurchasing] = useState<string | null>(null)
+  const [purchasedProducts, setPurchasedProducts] = useState<Set<string>>(new Set())
+  const [activeSubscriptionId, setActiveSubscriptionId] = useState<string | null>(null)
 
   const [showConfig, setShowConfig] = useState(false)
   const [config, setConfig] = useState(loadConfig)
@@ -64,64 +84,120 @@ export default function App() {
     const needsConfig = !localStorage.getItem(STORAGE_KEY)
     if (needsConfig) setShowConfig(true)
     initialize(config)
+    const storedUser = loadUser()
+    if (storedUser) {
+      setUserId(storedUser.userId)
+      setEmail(storedUser.email)
+    }
   }, [initialize])
 
   useEffect(() => {
     if (ready && !customerId && !showConfig) {
-      const newUserId = generateRandomUserId()
-      const newEmail = generateRandomEmail(newUserId)
-      setUserId(newUserId)
-      setEmail(newEmail)
-      client?.createCustomer({ userId: newUserId, email: newEmail }).then((result) => {
+      const storedUser = loadUser()
+      const finalUserId = storedUser?.userId || generateRandomUserId()
+      const finalEmail = storedUser?.email || generateRandomEmail(finalUserId)
+      setUserId(finalUserId)
+      setEmail(finalEmail)
+      client?.createCustomer({ userId: finalUserId, email: finalEmail }).then((result: { id: string }) => {
         const id = (result as { id: string }).id
-        if (id) setCustomerId(id)
-      }).catch(console.error)
+        if (id) {
+          setCustomerId(id)
+          saveUser(finalUserId, finalEmail)
+        }
+      }).catch((err) => console.error('[App] Create customer error:', err))
     }
   }, [ready, customerId, client, setCustomerId, showConfig])
 
   useEffect(() => {
-    if (client) {
-      client.listPlans().then(setPlans).catch(console.error)
-      client.listProducts().then(setProducts).catch(console.error)
-    }
-  }, [client])
-
-  const checkAllEntitlements = useCallback(async () => {
-    if (!client || !customerId) return
-    const features = ["pro_access", "api_calls", "storage_gb", "seats"]
-    const results: Record<string, { allowed: boolean; remaining: number | null; limit: number | null }> = {}
-    for (const feature of features) {
-      try {
-        const result = await client.checkEntitlement({ customerId, featureId: feature })
-        results[feature] = {
-          allowed: result.allowed,
-          remaining: result.balance?.remaining ?? null,
-          limit: result.balance?.limit ?? null,
+    if (client && customerId) {
+      client.listSubscriptions().then((res) => {
+        const activeSub = res.subscriptions.find(
+          (s) => s.status === "active" || s.status === "trialing" || s.status === "past_due"
+        )
+        if (activeSub) {
+          setSubscriptionStatus(activeSub.status)
+          setActiveSubscriptionId(activeSub.id)
+        } else {
+          setSubscriptionStatus(null)
+          setActiveSubscriptionId(null)
         }
-      } catch {
-        results[feature] = { allowed: false, remaining: null, limit: null }
-      }
+      }).catch((err) => console.error('[App] List subscriptions error:', err))
     }
-    setEntitlements(results)
   }, [client, customerId])
 
   useEffect(() => {
-    if (customerId) checkAllEntitlements()
-  }, [customerId, checkAllEntitlements])
+    if (client) {
+      client.listPlans().then((p) => { setPlans(p) }).catch((err) => console.error('[App] List plans error:', err))
+      client.listProducts().then((p) => { setProducts(p) }).catch((err) => console.error('[App] List products error:', err))
+      client.listFeatures().then((f) => { setFeatures(f) }).catch((err) => console.error('[App] List features error:', err))
+    }
+  }, [client])
+
+  useEffect(() => {
+    if (client && customerId) {
+      client.listPurchases().then((res) => {
+        const ids = new Set(res.purchases.filter((p) => p.status === "completed").map((p) => p.productInternalId))
+        setPurchasedProducts(ids)
+      }).catch(() => {})
+    }
+  }, [client, customerId])
+
+  const checkAllEntitlements = useCallback(async () => {
+    if (!client || !customerId) return
+    const featureIds = features.map((f) => f.id)
+    if (featureIds.length === 0) return
+    const results: Record<string, { allowed: boolean; remaining: number | null; limit: number | null; unlimited: boolean }> = {}
+    for (const featureId of featureIds) {
+      try {
+        const result = await client.checkEntitlement({ customerId, featureId })
+        const unlimited = result.balance?.unlimited ?? false
+        results[featureId] = {
+          allowed: result.allowed,
+          remaining: unlimited ? null : (result.balance?.remaining ?? null),
+          limit: unlimited ? null : (result.balance?.limit ?? null),
+          unlimited,
+        }
+      } catch (err) {
+        console.error(`[App] Entitlement check error for ${featureId}:`, err)
+        results[featureId] = { allowed: false, remaining: null, limit: null, unlimited: false }
+      }
+    }
+    setEntitlements(results)
+  }, [client, customerId, features])
+
+  useEffect(() => {
+    if (customerId && features.length > 0) checkAllEntitlements()
+  }, [customerId, features, checkAllEntitlements])
 
   const handleSubscribe = async (planId: string) => {
     if (!client || !customerId) return
     setLoading(true)
     try {
       const result = await client.subscribeToPlan({ customerId, planId })
-      console.log('[Subscribe] Full response:', result)
-      console.log('[Subscribe] Status:', result.status)
-      console.log('[Subscribe] Checkout:', result.checkout)
-      console.log('[Subscribe] Nomba Order Ref:', result.nombaOrderReference)
-      
+
+      setSubscriptionStatus(result.status)
+
       if (result.checkout?.checkoutLink) {
-        console.log('[Subscribe] Opening checkout:', result.checkout.checkoutLink)
-        window.open(result.checkout.checkoutLink, "_blank")
+        const newTab = window.open(result.checkout.checkoutLink, "_blank")
+        if (!newTab || newTab.closed || typeof newTab.closed === 'undefined') {
+          window.location.href = result.checkout.checkoutLink
+        }
+
+        if (result.nombaOrderReference) {
+          const finalResult = await client.waitForPayment(result.nombaOrderReference, {
+            onAttempt: () => {},
+          })
+          if (finalResult.status === "success" || finalResult.alreadyProcessed) {
+            setSubscriptionStatus("active")
+            client.listSubscriptions().then((res) => {
+              const sub = res.subscriptions.find(
+                (s) => s.status === "active" || s.status === "trialing" || s.status === "past_due"
+              )
+              if (sub) setActiveSubscriptionId(sub.id)
+            })
+            checkAllEntitlements()
+          }
+        }
       } else if (result.status === "active") {
         alert("Already subscribed to this plan!")
       } else if (result.status === "trialing") {
@@ -141,20 +217,26 @@ export default function App() {
     setPurchasing(productInternalId)
     try {
       const result = await client.purchaseProduct({ customerId, productInternalId })
-      console.log('[Purchase] Full response:', result)
-      console.log('[Purchase] Checkout:', (result as any).checkout)
-      console.log('[Purchase] Nomba Order Ref:', (result as any).nombaOrderReference)
-      
+
       const checkoutLink = (result as any).checkout?.checkoutLink || (result as any).checkoutLink
       if (checkoutLink) {
-        console.log('[Purchase] Opening checkout:', checkoutLink)
-        // Try new tab first, fallback to same tab if blocked
         const newTab = window.open(checkoutLink, "_blank")
         if (!newTab || newTab.closed || typeof newTab.closed === 'undefined') {
-          // Popup blocked - redirect in same tab
           window.location.href = checkoutLink
         }
+
+        const orderRef = (result as any).nombaOrderReference
+        if (orderRef) {
+          const finalResult = await client.waitForPayment(orderRef, {
+            onAttempt: () => {},
+          })
+          if (finalResult.status === "success" || finalResult.alreadyProcessed) {
+            setPurchasedProducts((prev) => new Set([...prev, productInternalId]))
+            checkAllEntitlements()
+          }
+        }
       } else if ((result as any).status === "completed") {
+        setPurchasedProducts((prev) => new Set([...prev, productInternalId]))
         alert("Purchase completed!")
       } else {
         alert("Purchase initiated but no checkout link returned. Check console.")
@@ -163,6 +245,42 @@ export default function App() {
       console.error('[Purchase] Error:', err)
     } finally {
       setPurchasing(null)
+    }
+  }
+
+  const handleCreateTestUser = async () => {
+    if (!client) return
+    clearUser()
+    const newUserId = generateRandomUserId()
+    const newEmail = generateRandomEmail(newUserId)
+    try {
+      const result = await client.createCustomer({ userId: newUserId, email: newEmail })
+      const id = (result as { id: string }).id
+      if (id) {
+        setCustomerId(id)
+        saveUser(newUserId, newEmail)
+        setUserId(newUserId)
+        setEmail(newEmail)
+        setSubscriptionStatus(null)
+        setEntitlements({})
+      }
+    } catch (err) {
+      console.error('[CreateUser] Error:', err)
+    }
+  }
+
+  const handleCancelSubscription = async () => {
+    if (!client || !activeSubscriptionId) return
+    setLoading(true)
+    try {
+      await client.cancelSubscription(activeSubscriptionId)
+      setSubscriptionStatus(null)
+      setActiveSubscriptionId(null)
+      setEntitlements({})
+    } catch (err) {
+      console.error('[Cancel] Error:', err)
+    } finally {
+      setLoading(false)
     }
   }
 
@@ -244,7 +362,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-background font-sans antialiased">
-      <header className="border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60 sticky top-0 z-50">
+      <header className="border-b bg-background/95 backdrop-blur supports-backdrop-filter:bg-background/60 sticky top-0 z-50">
         <div className="container mx-auto flex h-16 items-center justify-between px-4">
           <div className="flex items-center gap-2">
             <Zap className="h-6 w-6 text-primary" />
@@ -260,6 +378,9 @@ export default function App() {
                 Customer: {customerId.slice(0, 12)}...
               </Badge>
             )}
+            <Button variant="ghost" size="icon" onClick={handleCreateTestUser} title="Create new test user">
+              <UserPlus className="h-4 w-4" />
+            </Button>
             <Button variant="ghost" size="icon" onClick={() => setShowConfig(true)} title="Change credentials">
               <Settings className="h-4 w-4" />
             </Button>
@@ -294,7 +415,6 @@ export default function App() {
                     <span className="text-3xl font-bold">{formatPrice(plan.priceAmount, plan.priceCurrency)}</span>
                     <span className="text-muted-foreground">{getIntervalLabel(plan.interval)}</span>
                   </div>
-                  <p className="text-xs text-muted-foreground">(Nomba shows amount in kobo: {plan.priceAmount.toLocaleString()} = {formatPrice(plan.priceAmount, plan.priceCurrency)})</p>
                   <div className="space-y-2">
                     {plan.features.map((f: FeatureInput) => (
                       <div key={f.featureId} className="flex items-center gap-2 text-sm">
@@ -319,6 +439,23 @@ export default function App() {
                       plan.ctaText || "Subscribe"
                     )}
                   </Button>
+                  {subscribed && (
+                    <Button
+                      variant="destructive"
+                      className="w-full"
+                      disabled={loading}
+                      onClick={handleCancelSubscription}
+                    >
+                      {loading ? (
+                        <>
+                          <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                          Canceling...
+                        </>
+                      ) : (
+                        "Cancel Subscription"
+                      )}
+                    </Button>
+                  )}
                   {plan.interval === "test_15min" && (
                     <p className="text-xs text-muted-foreground text-center">
                       ⚡ Test subscription expires in 15 minutes
@@ -351,7 +488,6 @@ export default function App() {
                     {product.priceAmount !== null ? (
                       <>
                         <span className="text-3xl font-bold">{formatPrice(product.priceAmount, product.priceCurrency)}</span>
-                        <p className="text-xs text-muted-foreground">(Nomba shows amount in kobo: {product.priceAmount.toLocaleString()})</p>
                       </>
                     ) : (
                       <span className="text-3xl font-bold text-muted-foreground">Free</span>
@@ -368,7 +504,7 @@ export default function App() {
                   </div>
                   <Button
                     className="w-full"
-                    disabled={purchasing === product.internalId}
+                    disabled={purchasing === product.internalId || purchasedProducts.has(product.internalId)}
                     onClick={() => handlePurchase(product.internalId)}
                   >
                     {purchasing === product.internalId ? (
@@ -376,6 +512,8 @@ export default function App() {
                         <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                         Processing...
                       </>
+                    ) : purchasedProducts.has(product.internalId) ? (
+                      "Purchased"
                     ) : product.priceAmount === 0 ? (
                       "Get Free"
                     ) : (
@@ -399,33 +537,30 @@ export default function App() {
           <h2 className="text-2xl font-bold mb-4">Entitlements & Features</h2>
           <p className="text-muted-foreground mb-6">Current access levels for this customer.</p>
           <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
-            {[
-              { id: "pro_access", label: "Pro Access", icon: Crown, type: "boolean" as const },
-              { id: "api_calls", label: "API Calls", icon: Zap, type: "limit" as const },
-              { id: "storage_gb", label: "Storage (GB)", icon: Lock, type: "limit" as const },
-              { id: "seats", label: "Team Seats", icon: Unlock, type: "limit" as const },
-            ].map((feature) => {
+            {features.map((feature) => {
               const entitlement = entitlements[feature.id]
-              const Icon = feature.icon
+              const Icon = feature.type === "boolean" ? Crown : Zap
               return (
                 <Card key={feature.id}>
                   <CardContent className="pt-6">
                     <div className="flex items-center gap-2 mb-2">
                       <Icon className="h-5 w-5 text-primary" />
-                      <span className="font-medium">{feature.label}</span>
+                      <span className="font-medium">{feature.name}</span>
                     </div>
                     <div className="space-y-1">
                       <div className="flex items-center justify-between text-sm">
                         <span className={cn(entitlement?.allowed ? "text-green-600" : "text-red-600")}>
                           {entitlement?.allowed ? "Active" : "Inactive"}
                         </span>
-                        {entitlement?.limit != null && entitlement?.remaining != null && (
+                        {entitlement?.unlimited ? (
+                          <span className="text-muted-foreground">Unlimited</span>
+                        ) : entitlement?.limit != null && entitlement?.remaining != null ? (
                           <span className="text-muted-foreground">
                             {entitlement.remaining} / {entitlement.limit}
                           </span>
-                        )}
+                        ) : null}
                       </div>
-                      {entitlement?.limit != null && entitlement?.remaining != null && (
+                      {!entitlement?.unlimited && entitlement?.limit != null && entitlement?.remaining != null && (
                         <div className="h-2 bg-muted rounded-full overflow-hidden">
                           <div
                             className="h-full bg-primary transition-all"
@@ -447,6 +582,13 @@ export default function App() {
                 </Card>
               )
             })}
+            {features.length === 0 && (
+              <Card className="col-span-full text-center py-12">
+                <CardContent>
+                  <p className="text-muted-foreground">No features found. Create features in your Semaphore dashboard.</p>
+                </CardContent>
+              </Card>
+            )}
           </div>
         </section>
 
